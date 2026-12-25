@@ -37,15 +37,21 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.animation.LinearInterpolator;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.secuso.privacyfriendly2048.R;
 import org.secuso.privacyfriendly2048.activities.helper.BaseActivityWithoutNavBar;
+import org.secuso.privacyfriendly2048.activities.helper.BoardRules;
 import org.secuso.privacyfriendly2048.activities.helper.GameState;
 import org.secuso.privacyfriendly2048.activities.helper.GameStatistics;
 import org.secuso.privacyfriendly2048.activities.helper.Gestures;
+import org.secuso.privacyfriendly2048.activities.helper.MoveHistory;
+import org.secuso.privacyfriendly2048.activities.helper.SavedGame;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -53,10 +59,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Calendar;
-import java.util.Iterator;
+import java.util.Random;
 
 /**
  * This activity contains the entire game and draws the game field depending on the selected mode and the screen size.
@@ -81,9 +85,7 @@ public class GameActivity extends BaseActivityWithoutNavBar {
     public TextView textFieldRecord;
     public int numberFieldSize = 0;
     static Element[][] elements = null;
-    // undo history, newest first
-    static ArrayDeque<int[]> undoNumbers = new ArrayDeque<>();
-    static ArrayDeque<Integer> undoPoints = new ArrayDeque<>();
+    static MoveHistory history = new MoveHistory();
     static Element[][] backgroundElements;
     static GameState gameState = null;
 
@@ -103,16 +105,12 @@ public class GameActivity extends BaseActivityWithoutNavBar {
     public static boolean moved = false;
     public static boolean firstTime = true;
     public static boolean newGame;
-    public boolean won2048 = false;
-    public static boolean gameOver = false;
     public static boolean createNewGame = true;
     public static boolean undo = false;
-    public static final int MAX_UNDO_STEPS = 10;
     public static boolean animationActivated = true;
     public static boolean saveState = true;
 
-    public final int WINTHRESHOLD = 2048;
-    public final double PROPABILITYFORTWO = 0.9;
+    private final Random random = new Random();
     View.OnTouchListener swipeListener;
 
 
@@ -125,15 +123,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
     public int highestNumber;
 
     private Activity myActivity;
+    // tells the player that the game is won or lost
+    private AlertDialog endDialog;
 
-
-    @Override
-    public boolean onPrepareOptionsMenu(Menu menu) {
-        MenuItem item = menu.findItem(R.id.action_settings);
-        item.setVisible(false);
-        super.onPrepareOptionsMenu(menu);
-        return true;
-    }
 
     @Override
     public void onPause() {
@@ -142,6 +134,13 @@ public class GameActivity extends BaseActivityWithoutNavBar {
 
         super.onPause();
 
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (endDialog != null)
+            endDialog.dismiss();
+        super.onDestroy();
     }
 
     @Override
@@ -171,17 +170,17 @@ public class GameActivity extends BaseActivityWithoutNavBar {
 
     }
     private void handleUndo() {
-        if (!undoNumbers.isEmpty()) {
-            int[] last_numbers = undoNumbers.pop();
+        if (!history.isEmpty()) {
+            MoveHistory.Step step = history.undo();
             gameStatistics.undo();
             Element[][] restored = deepCopy(elements);
             for (int i = 0; i < restored.length; i++) {
                 for (int j = 0; j < restored[i].length; j++) {
-                    restored[i][j].setNumber(last_numbers[i * n + j]);
+                    restored[i][j].setNumber(step.board[i * n + j]);
                 }
             }
             elements = restored;
-            points = undoPoints.pop();
+            points = step.points;
             number_field.removeAllViews();
             //number_field_background.removeAllViews();
             textFieldPoints.setText("" + points);
@@ -206,18 +205,23 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         }
     }
 
-    private void pushUndo(int[] numbers, int pts) {
-        undoNumbers.push(numbers);
-        undoPoints.push(pts);
-        while (undoNumbers.size() > MAX_UNDO_STEPS) {
-            undoNumbers.pollLast();
-            undoPoints.pollLast();
+    /**
+     * Finishes a swipe after the elements were moved.
+     */
+    private void finishMove(int[] boardBefore, int pointsBefore, int direction) {
+        MoveHistory.Step step = null;
+        if (moved) {
+            gameStatistics.addMoves(1);
+            step = history.push(boardBefore, pointsBefore, direction);
+            updateUndoButton();
         }
-        updateUndoButton();
+        addNumber(step);
+        setDPositions(animationActivated);
+        updateGameState();
     }
 
     private void updateUndoButton() {
-        undo = !undoNumbers.isEmpty();
+        undo = !history.isEmpty();
         undoButton.setVisibility(undo ? View.VISIBLE : View.INVISIBLE);
     }
 
@@ -240,8 +244,7 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         restartButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                saveStatisticsToFile(gameStatistics);
-                createNewGame();
+                confirmRestart();
             }
         });
         undoButton = (ImageButton) findViewById(R.id.undoButton);
@@ -308,7 +311,7 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         setListener();
         if (newGame) {
             moved = true;
-            addNumber();
+            addNumber(null);
         }
         newGame = false;
 
@@ -320,24 +323,16 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         n = intent.getIntExtra("n", 4);
         newGame = intent.getBooleanExtra("new", true);
         filename = intent.getStringExtra("filename");
-        undoNumbers.clear();
-        undoPoints.clear();
         if (!newGame) {
             gameState = readStateFromFile();
             points = gameState.points;
             gameState.ensureHistory();
-            // stored oldest first, the deques are newest first
-            for (int i = 0; i < gameState.undoNumbers.size() && i < gameState.undoPoints.size(); i++) {
-                if (gameState.undoNumbers.get(i).length == n * n) {
-                    undoNumbers.push(gameState.undoNumbers.get(i));
-                    undoPoints.push(gameState.undoPoints.get(i));
-                }
-            }
         } else {
             gameState = new GameState(n);
             newGame = true;
         }
-        undo = !undoNumbers.isEmpty();
+        history = gameState.history;
+        undo = !history.isEmpty();
         elements = new Element[n][n];
         backgroundElements = new Element[n][n];
         saveState = true;
@@ -354,25 +349,19 @@ public class GameActivity extends BaseActivityWithoutNavBar {
     }
 
     public void updateGameState() {
+        boolean won = gameState.won;
         gameState = new GameState(elements, elements);
         gameState.n = n;
         gameState.points = points;
-        gameState.undoNumbers = new ArrayList<>();
-        gameState.undoPoints = new ArrayList<>();
-        Iterator<int[]> numbersIt = undoNumbers.descendingIterator();
-        Iterator<Integer> pointsIt = undoPoints.descendingIterator();
-        while (numbersIt.hasNext() && pointsIt.hasNext()) {
-            gameState.undoNumbers.add(numbersIt.next());
-            gameState.undoPoints.add(pointsIt.next());
-        }
+        gameState.won = won;
+        gameState.history = history;
         // keep the single-step fields filled for compatibility with older versions
-        if (!undoNumbers.isEmpty()) {
-            gameState.last_numbers = undoNumbers.peekFirst();
-            gameState.last_points = undoPoints.peekFirst();
+        if (!history.isEmpty()) {
+            gameState.last_numbers = history.peek().board;
+            gameState.last_points = history.peek().points;
         }
         gameState.undo = undo;
         updateHighestNumber();
-        check2048();
 
     }
 
@@ -409,8 +398,6 @@ public class GameActivity extends BaseActivityWithoutNavBar {
                 elements[i][j].setNumber(gameState.getNumber(i, j));
 
                 elements[i][j].drawItem();
-                if (elements[i][j].getNumber() >= WINTHRESHOLD)
-                    won2048 = true;
                 RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(number_size, number_size);
                 lp.setMarginStart(abstand + j * (number_size + abstand));
                 lp.topMargin = abstand + i * (number_size + abstand);
@@ -426,9 +413,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         }
         if (newGame) {
             moved = true;
-            addNumber();
+            addNumber(null);
             moved = true;
-            addNumber();
+            addNumber(null);
             newGame = false;
         }
     }
@@ -519,15 +506,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
             }
 
         }
-        if (moved) {
-            gameStatistics.addMoves(1);
-            pushUndo(temp, temp_points);
-        }
         if (moved)
             gameStatistics.moveT();
-        addNumber();
-        setDPositions(animationActivated);
-        updateGameState();
+        finishMove(temp, temp_points, MoveHistory.UP);
         //es wurde nach oben gewischt, hier den Code einfügen
         return false;
     }
@@ -598,15 +579,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
             }
 
         }
-        if (moved) {
-            gameStatistics.addMoves(1);
-            pushUndo(temp, temp_points);
-        }
         if (moved)
             gameStatistics.moveR();
-        addNumber();
-        setDPositions(animationActivated);
-        updateGameState();
+        finishMove(temp, temp_points, MoveHistory.RIGHT);
 
         //es wurde nach rechts gewischt, hier den Code einfügen
         return false;
@@ -677,15 +652,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
             }
 
         }
-        if (moved) {
-            gameStatistics.addMoves(1);
-            pushUndo(temp, temp_points);
-        }
         if (moved)
             gameStatistics.moveL();
-        addNumber();
-        setDPositions(animationActivated);
-        updateGameState();
+        finishMove(temp, temp_points, MoveHistory.LEFT);
         //es wurde nach links gewischt, hier den Code einfügen
         return false;
     }
@@ -755,15 +724,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
             }
 
         }
-        if (moved) {
-            gameStatistics.addMoves(1);
-            pushUndo(temp, temp_points);
-        }
         if (moved)
             gameStatistics.moveD();
-        addNumber();
-        setDPositions(animationActivated);
-        updateGameState();
+        finishMove(temp, temp_points, MoveHistory.DOWN);
         //es wurde nach unten gewischt, hier den Code einfügen
         return false;
     }
@@ -852,38 +815,89 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         }
     }
 
-    public void check2048() {
-        if (won2048 == false) {
-            for (int i = 0; i < elements.length; i++) {
-                for (int j = 0; j < elements[i].length; j++) {
-                    if (elements[i][j].number == WINTHRESHOLD) {
-
-                        saveStatisticsToFile(gameStatistics);
-                        //MESSAGE
-                        new AlertDialog.Builder(this)
-                                .setTitle((this.getResources().getString(R.string.Titel_V_Message)))
-                                .setMessage((this.getResources().getString(R.string.Winning_Message)))
-                                .setNegativeButton((this.getResources().getString(R.string.No_Message)), new DialogInterface.OnClickListener() {
-                                    @Override
-                                    public void onClick(DialogInterface dialog, int which) {
-                                        onBackPressed();
-
-                                    }
-                                })
-                                .setPositiveButton((this.getResources().getString(R.string.Yes_Message)), new DialogInterface.OnClickListener() {
-                                    @Override
-                                    public void onClick(DialogInterface dialog, int which) {
-                                    }
-                                })
-                                .setCancelable(false)
-                                .create().show();
-                        won2048 = true;
-                    }
-                }
-            }
+    /**
+     * Shows a message if the board is complete or no more moves are possible.
+     */
+    private void checkGameEnd() {
+        if (isFinishing() || (endDialog != null && endDialog.isShowing()))
+            return;
+        int[] board = toNumbers(elements);
+        boolean lastMove = !BoardRules.hasMoves(board, n);
+        if (BoardRules.isComplete(board) && (lastMove || !gameState.won)) {
+            gameWon(lastMove);
+        } else if (lastMove) {
+            gameOver();
         }
     }
 
+    private void gameWon(boolean lastMove) {
+        saveStatisticsToFile(gameStatistics);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.complete_title)
+                .setNegativeButton(R.string.No_Message, (dialog, which) -> {
+                    // the completed board is kept, so it can be looked at again
+                    gameState.won = true;
+                    onBackPressed();
+                })
+                .setCancelable(false);
+        if (lastMove) {
+            builder.setMessage(getString(R.string.complete_message_new_game, points))
+                    .setPositiveButton(R.string.Yes_Message, (dialog, which) -> createNewGame());
+            addUndoButton(builder);
+        } else {
+            builder.setMessage(getString(R.string.complete_message_continue, points))
+                    .setPositiveButton(R.string.Yes_Message, (dialog, which) -> gameState.won = true);
+        }
+        endDialog = builder.show();
+    }
+
+    private void addUndoButton(AlertDialog.Builder builder) {
+        if (!history.isEmpty())
+            builder.setNeutralButton(R.string.undo, (dialog, which) -> handleUndo());
+    }
+
+    private void confirmRestart() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.restart_title)
+                .setMessage(R.string.restart_message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.restart_confirm, (dialog, which) -> {
+                    saveStatisticsToFile(gameStatistics);
+                    createNewGame();
+                })
+                .show();
+    }
+
+    private void showSaveDialog() {
+        String defaultName = getString(R.string.save_game_default_name, SavedGame.list(getFilesDir()).size() + 1);
+        EditText name = new EditText(this);
+        name.setSingleLine();
+        name.setHint(R.string.save_game_name);
+        name.setText(defaultName);
+        name.selectAll();
+        FrameLayout container = new FrameLayout(this);
+        int padding = getResources().getDimensionPixelSize(R.dimen.dialog_field_margin);
+        container.setPadding(padding, 0, padding, 0);
+        container.addView(name);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.save_game)
+                .setView(container)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.save, (dialog, which) -> {
+                    String text = name.getText().toString().trim();
+                    if (text.isEmpty())
+                        text = defaultName;
+                    int message = R.string.save_game_done;
+                    try {
+                        SavedGame.save(getFilesDir(), text, gameState);
+                    } catch (IOException e) {
+                        Log.e("saving", "Cannot save game", e);
+                        message = R.string.save_game_failed;
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+                })
+                .show();
+    }
 
     public void setDPositions(boolean animation) {
         long SCALINGSPEED = GameActivity.SCALINGSPEED;
@@ -1018,7 +1032,12 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         }
     }
 
-    public void addNumber() {
+    /**
+     * Adds a new number to the field if something was moved.
+     *
+     * @param step the move that was just made, null for the first numbers of a new game
+     */
+    private void addNumber(MoveHistory.Step step) {
 
         if (points > record) {
             record = points;
@@ -1026,46 +1045,23 @@ public class GameActivity extends BaseActivityWithoutNavBar {
             textFieldRecord.setText("" + record);
         }
         if (moved) {
-            gameOver = false;
             moved = false;
             textFieldPoints.setText("" + points);
-            Element[] empty_fields = new Element[n * n];
-            int counter = 0;
-            for (int i = 0; i < elements.length; i++) {
-                for (int j = 0; j < elements[i].length; j++) {
-                    if (elements[i][j].number == 0) {
-                        empty_fields[counter++] = elements[i][j];
-                    }
-                }
-            }
-            if (counter > 0) {
-                int index = (int) (Math.random() * counter);
-                int number = 2;
-                if (Math.random() > PROPABILITYFORTWO)
-                    number = 4;
-
-                empty_fields[index].setNumber(number);
-                empty_fields[index].drawItem();
+            int[] avoid = step == null ? null : history.getUndoneTile(step.board, step.direction);
+            int[] tile = BoardRules.chooseTile(toNumbers(elements), n, avoid, random);
+            if (tile != null) {
+                if (step != null)
+                    step.tile = tile;
+                Element element = elements[tile[0] / n][tile[0] % n];
+                element.setNumber(tile[1]);
+                element.drawItem();
                 if (animationActivated) {
-                    empty_fields[index].setAlpha(0);
-                    empty_fields[index].animate().alpha(1).setInterpolator(new LinearInterpolator()).setStartDelay(MOVINGSPEED).setDuration(ADDINGSPEED).start();
-                }
-                if (counter == 1) {
-                    gameOver = true;
-                    for (int i = 0; i < elements.length; i++) {
-                        for (int j = 0; j < elements[i].length; j++) {
-                            if ((i + 1 < elements.length && elements[i][j].number == elements[i + 1][j].number) || (j + 1 < elements[i].length && elements[i][j].number == elements[i][j + 1].number)) {
-                                gameOver = false;
-                            }
-                        }
-                    }
+                    element.setAlpha(0);
+                    element.animate().alpha(1).setInterpolator(new LinearInterpolator()).setStartDelay(MOVINGSPEED).setDuration(ADDINGSPEED).start();
                 }
             }
             updateGameState();
-
-            if (gameOver) {
-                gameOver();
-            }
+            checkGameEnd();
         }
         Log.i("number of elements", "" + number_field.getChildCount() + ", " + number_field_background.getChildCount());
     }
@@ -1073,7 +1069,7 @@ public class GameActivity extends BaseActivityWithoutNavBar {
     public void gameOver() {
         Log.i("record", "" + record + ", " + gameStatistics.getRecord());
         saveStatisticsToFile(gameStatistics);
-        new AlertDialog.Builder(this)
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle((this.getResources().getString(R.string.Titel_L_Message, points)))
                 .setMessage(this.getResources().getString(R.string.Lost_Message, points))
                 .setNegativeButton((this.getResources().getString(R.string.No_Message)), new DialogInterface.OnClickListener() {
@@ -1094,15 +1090,15 @@ public class GameActivity extends BaseActivityWithoutNavBar {
                         createNewGame();
                     }
                 })
-                .setCancelable(false)
-                .create().show();
-        Log.i("record", "danach");
+                .setCancelable(false);
+        addUndoButton(builder);
+        endDialog = builder.show();
     }
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         // Inflate the menu; this adds items to the action bar if it is present.
-        getMenuInflater().inflate(R.menu.main, menu);
+        getMenuInflater().inflate(R.menu.game, menu);
         return true;
     }
 
@@ -1113,9 +1109,11 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         // as you specify a parent activity in AndroidManifest.xml.
         int id = item.getItemId();
 
-        //noinspection SimplifiableIfStatement
-
-        if (id == R.id.action_settings) {
+        if (id == R.id.action_save_game) {
+            showSaveDialog();
+            return true;
+        } else if (id == R.id.action_load_game) {
+            startActivity(new Intent(this, SavedGamesActivity.class));
             return true;
         } else if (id == android.R.id.home) {
             save();
@@ -1129,8 +1127,9 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         // TODO Auto-generated method stub
         super.onWindowFocusChanged(hasFocus);
         start();
-
-
+        // also covers games that were left while the message was shown
+        if (hasFocus)
+            checkGameEnd();
     }
 
     @Override
@@ -1145,7 +1144,7 @@ public class GameActivity extends BaseActivityWithoutNavBar {
         if (saveState) {
             try {
                 if (filename == null)
-                    filename = "state" + n + ".txt";
+                    filename = SavedGame.getCurrentGameFilename(n);
                 File file = new File(getFilesDir(), filename);
                 FileOutputStream fileOut = new FileOutputStream(file);
                 ObjectOutputStream out = new ObjectOutputStream(fileOut);
@@ -1161,7 +1160,7 @@ public class GameActivity extends BaseActivityWithoutNavBar {
     public boolean deleteStateFile() {
         try {
             if (filename == null)
-                filename = "state" + n + ".txt";
+                filename = SavedGame.getCurrentGameFilename(n);
             File directory = getFilesDir();
             File f = new File(directory, filename);
             return f.delete();

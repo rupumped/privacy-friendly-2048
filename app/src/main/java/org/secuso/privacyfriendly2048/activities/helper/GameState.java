@@ -23,7 +23,6 @@ package org.secuso.privacyfriendly2048.activities.helper;
 import org.secuso.privacyfriendly2048.activities.Element;
 
 import java.io.Serializable;
-import java.util.ArrayList;
 
 /**
  * @author Julian Wadephul and Saskia Jacob
@@ -39,9 +38,10 @@ public class GameState implements Serializable {
     public int points = 0;
     public int last_points = 0;
     public boolean undo = false;
-    // undo history, oldest first; null when loaded from a save file written before multi-step undo
-    public ArrayList<int[]> undoNumbers = new ArrayList<>();
-    public ArrayList<Integer> undoPoints = new ArrayList<>();
+    // null when loaded from a save file written before multi-step undo
+    public MoveHistory history = new MoveHistory();
+    // the player already knows that this game is won
+    public boolean won = false;
 
     public GameState(int size) {
         numbers = new int[size * size];
@@ -98,12 +98,10 @@ public class GameState implements Serializable {
      * Makes sure the undo history exists, migrating the single undo step of older save files.
      */
     public void ensureHistory() {
-        if (undoNumbers == null || undoPoints == null) {
-            undoNumbers = new ArrayList<>();
-            undoPoints = new ArrayList<>();
+        if (history == null) {
+            history = new MoveHistory();
             if (undo && last_numbers != null) {
-                undoNumbers.add(last_numbers);
-                undoPoints.add(last_points);
+                history.push(last_numbers, last_points, MoveHistory.UNKNOWN);
             }
         }
     }
